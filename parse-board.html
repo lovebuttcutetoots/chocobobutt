@@ -1109,7 +1109,10 @@ kbd{font-family:inherit;font-size:10.5px;font-weight:700;padding:1px 5px;border-
       case '03': { const id = L[2]; LP.names[id] = L[3]; const j = JOBIDS[parseInt(L[4], 16)];
         if (j) { LP.jobs[id] = j; if (LP.enc && !LP.enc.jobs[id]) LP.enc.jobs[id] = j; } // late joiner: first job seen in the fight
         if (isPlayerId(L[6])) LP.owners[id] = L[6]; break; }
-      case '11': { const n = parseInt(L[2], 10) || 0; LP.party = new Set(L.slice(3, 3 + n));
+      // Line 11's count is your own party's size, but in alliance raids the line goes on to list all
+      // 24 alliance members. Take every player id on the line, not just the first `count`, so the
+      // other two alliance parties aren't filtered out. (The last field is the line hash; isPlayerId skips it.)
+      case '11': { LP.party = new Set(L.slice(3).filter(isPlayerId));
         // mid-fight party change: add, never remove, so anyone who took part in the pull keeps their row
         if (LP.enc) for (const id of LP.party) LP.enc.party.add(id);
         break; }
