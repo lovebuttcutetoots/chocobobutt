@@ -1109,7 +1109,10 @@ kbd{font-family:inherit;font-size:10.5px;font-weight:700;padding:1px 5px;border-
       case '03': { const id = L[2]; LP.names[id] = L[3]; const j = JOBIDS[parseInt(L[4], 16)];
         if (j) { LP.jobs[id] = j; if (LP.enc && !LP.enc.jobs[id]) LP.enc.jobs[id] = j; } // late joiner: first job seen in the fight
         if (isPlayerId(L[6])) LP.owners[id] = L[6]; break; }
-      case '11': { const n = parseInt(L[2], 10) || 0; LP.party = new Set(L.slice(3, 3 + n));
+      // Line 11's count is your own party's size, but in alliance raids the line goes on to list all
+      // 24 alliance members. Take every player id on the line, not just the first `count`, so the
+      // other two alliance parties aren't filtered out. (The last field is the line hash; isPlayerId skips it.)
+      case '11': { LP.party = new Set(L.slice(3).filter(isPlayerId));
         // mid-fight party change: add, never remove, so anyone who took part in the pull keeps their row
         if (LP.enc) for (const id of LP.party) LP.enc.party.add(id);
         break; }
@@ -1121,20 +1124,32 @@ kbd{font-family:inherit;font-size:10.5px;font-weight:700;padding:1px 5px;border-
     }
   }
 
+  // Player rows built from one or more log encounters (several when a meter fight spans log segments),
+  // with stats summed per player and rates divided by `secs`.
+  // Party/self/jobs come from each encounter's own snapshot (see startEnc); LP is only the fallback for
+  // encounters that started before a 02/03 line was seen. No party list at all (solo) → keep every player.
+  function logRows(encs, secs){
+    const acc = {};
+    for (const E of encs) {
+      const party = E.party || LP.party, self = E.selfId || LP.selfId;
+      for (const [name, S] of Object.entries(E.stats)) {
+        if (!isPlayerId(S.id) || !(S.damage > 0 || S.heal > 0)) continue;
+        if (party.size && !party.has(S.id) && S.id !== self) continue;
+        const A = acc[name] || (acc[name] = {isMe:false, job:(E.jobs && E.jobs[S.id]) || LP.jobs[S.id] || '?',
+          damage:0, hits:0, crit:0, dh:0, cdh:0, max:0, maxName:'', heal:0, taken:0, deaths:0});
+        if (S.id === self) A.isMe = true;
+        for (const k of ['damage','hits','crit','dh','cdh','heal','taken','deaths']) A[k] += S[k];
+        if (S.max > A.max) { A.max = S.max; A.maxName = S.maxName; }
+      }
+    }
+    return Object.entries(acc).map(([name, A]) => ({key:name, name, isMe:A.isMe, job:A.job,
+      dps:A.damage / secs, damage:A.damage, hps:A.heal / secs, healed:A.heal, overheal:null, taken:A.taken, deaths:A.deaths,
+      crit:A.hits ? A.crit / A.hits * 100 : 0, dh:A.hits ? A.dh / A.hits * 100 : 0, cdh:A.hits ? A.cdh / A.hits * 100 : 0,
+      maxName:A.maxName, maxVal:A.max}));
+  }
   function encToSnap(E){
     const secs = Math.max(1, (E.end - E.start) / 1000);
-    // party/self/jobs from the encounter's own snapshot (see startEnc); fall back to LP for encounters
-    // that started before a 02/03 line was seen. No party list at all (solo) → keep every player.
-    const party = E.party || LP.party, self = E.selfId || LP.selfId;
-    const inParty = id => !party.size || party.has(id) || id === self;
-    const rows = [];
-    for (const [name, S] of Object.entries(E.stats)) {
-      if (!isPlayerId(S.id) || !(S.damage > 0 || S.heal > 0) || !inParty(S.id)) continue;
-      rows.push({key:name, name, isMe:S.id === self, job:(E.jobs && E.jobs[S.id]) || LP.jobs[S.id] || '?',
-        dps:S.damage / secs, damage:S.damage, hps:S.heal / secs, healed:S.heal, overheal:null, taken:S.taken, deaths:S.deaths,
-        crit:S.hits ? S.crit / S.hits * 100 : 0, dh:S.hits ? S.dh / S.hits * 100 : 0, cdh:S.hits ? S.cdh / S.hits * 100 : 0,
-        maxName:S.maxName, maxVal:S.max});
-    }
+    const rows = logRows([E], secs);
     const dmg = rows.reduce((a, r) => a + r.damage, 0), heal = rows.reduce((a, r) => a + r.healed, 0);
     const top = Object.entries(E.targets).sort((a, b) => b[1] - a[1])[0];
     return {t:E.end, secs, title:(top && top[0]) || E.zone || 'Encounter', zone:E.zone, duration:mmss(secs),
@@ -1170,6 +1185,25 @@ kbd{font-family:inherit;font-size:10.5px;font-weight:700;padding:1px 5px;border-
     const secs = h.secs != null && h.secs > 0 ? h.secs : durSecs(h.duration);
     return E.start < h.t + 8000 && E.end > h.t - secs * 1000 - 8000;
   };
+  // A fight the meter recorded keeps the meter's rows, but the meter sometimes sends only some players
+  // (often just you). Add every player the log has that the meter row list is missing, marked fromLog,
+  // with rates over the meter fight's duration, then recompute the fight totals from the rows.
+  // Earlier fromLog rows are dropped and rebuilt, so re-reading the log never doubles them.
+  function fillFromLog(h){
+    const meterRows = (h.rows || []).filter(r => !r.fromLog);
+    const secs = h.secs > 0 ? h.secs : Math.max(1, durSecs(h.duration));
+    const have = new Set(meterRows.map(r => r.name)), meterHasMe = meterRows.some(r => r.isMe);
+    const add = logRows(LP.all.filter(x => (h.segs || []).includes(x.key)), secs)
+      .filter(r => !have.has(r.name) && !(r.isMe && meterHasMe))
+      .map(r => ({...r, fromLog:true}));
+    const old = (h.rows || []).filter(r => r.fromLog);
+    if (!add.length && !old.length) return false;
+    if (JSON.stringify(old) === JSON.stringify(add)) return false;
+    h.rows = meterRows.concat(add);
+    h.damage = h.rows.reduce((a, r) => a + r.damage, 0); h.dps = h.damage / secs;
+    h.hps = h.rows.reduce((a, r) => a + r.healed, 0) / secs; h.deaths = h.rows.reduce((a, r) => a + r.deaths, 0);
+    return true;
+  }
   function reconcile(){
     const encs = LP.deferred.concat(LP.done); LP.deferred = []; LP.done = [];
     let changed = false;
@@ -1186,6 +1220,7 @@ kbd{font-family:inherit;font-size:10.5px;font-weight:700;padding:1px 5px;border-
           h.segs = [...new Set([...(h.segs || []), E.key])];
           const merged = mergeBd(LP.all.filter(x => h.segs.includes(x.key)).map(x => x.bd));
           if (!h.bd || h.bdFromLog || bdTotal(merged) >= bdTotal(h.bd) * 0.9) { h.bd = merged; h.bdFromLog = true; changed = true; }
+          if (!h.recovered && fillFromLog(h)) changed = true;
         }
       } else { history.push(encToSnap(E)); changed = true; }
     }
@@ -1216,7 +1251,10 @@ kbd{font-family:inherit;font-size:10.5px;font-weight:700;padding:1px 5px;border-
     if (!LP.has260 && LP.enc && Date.now() - LP.lastDmgT > ENC_GAP) finishEnc(LP.lastDmgT);
     if (!me && LP.selfName) me = LP.selfName;
     if (reconcile()) {
-      for (const h of history) if (live && h !== live && live.t === h.t) live.bd = h.bd;
+      for (const h of history) if (live && h !== live && live.t === h.t) {
+        live.bd = h.bd;
+        if (!live.active) Object.assign(live, {rows:h.rows, damage:h.damage, dps:h.dps, hps:h.hps, deaths:h.deaths});
+      }
       if (!live && history.length) live = history[0];
       save(true); renderHist(); render(); renderDetail(); renderGraph(false);
     }
