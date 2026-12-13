@@ -1040,7 +1040,12 @@ kbd{font-family:inherit;font-size:10.5px;font-weight:700;padding:1px 5px;border-
   resetLP();
   const isFriend = id => id === LP.selfId || LP.party.has(id);
 
-  function startEnc(ts){ LP.enc = {key:String(ts), start:ts, end:ts, zone:LP.zone, bd:newBd(ts), stats:{}, targets:{}}; LP.lastDmgT = ts; }
+  // Each encounter keeps its own copy of the party, self id and jobs as they were during the fight.
+  // encToSnap() builds rows from these, not from LP: when a log is read in one pass (folder connected
+  // after the fight), LP ends up holding the state at the END of the file — often a different party
+  // (e.g. back to a premade 4 after an 8-man duty), which used to drop the other players from the fight.
+  function startEnc(ts){ LP.enc = {key:String(ts), start:ts, end:ts, zone:LP.zone, bd:newBd(ts), stats:{}, targets:{},
+    party:new Set(LP.party), selfId:LP.selfId, jobs:{...LP.jobs}}; LP.lastDmgT = ts; }
   function finishEnc(endTs){
     const E = LP.enc; LP.enc = null; if (!E) return;
     E.end = Math.max(E.start, endTs);
@@ -1101,8 +1106,13 @@ kbd{font-family:inherit;font-size:10.5px;font-weight:700;padding:1px 5px;border-
     switch (t) {
       case '01': if (LP.enc) finishEnc(LP.has260 ? ts : LP.lastDmgT); LP.zone = L[3] || ''; break;
       case '02': LP.selfId = L[2]; LP.selfName = L[3]; break;
-      case '03': { const id = L[2]; LP.names[id] = L[3]; const j = JOBIDS[parseInt(L[4], 16)]; if (j) LP.jobs[id] = j; if (isPlayerId(L[6])) LP.owners[id] = L[6]; break; }
-      case '11': { const n = parseInt(L[2], 10) || 0; LP.party = new Set(L.slice(3, 3 + n)); break; }
+      case '03': { const id = L[2]; LP.names[id] = L[3]; const j = JOBIDS[parseInt(L[4], 16)];
+        if (j) { LP.jobs[id] = j; if (LP.enc && !LP.enc.jobs[id]) LP.enc.jobs[id] = j; } // late joiner: first job seen in the fight
+        if (isPlayerId(L[6])) LP.owners[id] = L[6]; break; }
+      case '11': { const n = parseInt(L[2], 10) || 0; LP.party = new Set(L.slice(3, 3 + n));
+        // mid-fight party change: add, never remove, so anyone who took part in the pull keeps their row
+        if (LP.enc) for (const id of LP.party) LP.enc.party.add(id);
+        break; }
       case '260': { LP.has260 = true; const inAct = L[2] === '1'; if (inAct && !LP.enc) startEnc(ts); else if (!inAct && LP.enc) finishEnc(ts); break; }
       case '21': case '22': logAbility(L, ts); break;
       case '24': logDot(L, ts); break;
@@ -1113,11 +1123,14 @@ kbd{font-family:inherit;font-size:10.5px;font-weight:700;padding:1px 5px;border-
 
   function encToSnap(E){
     const secs = Math.max(1, (E.end - E.start) / 1000);
-    const inParty = id => !LP.party.size || LP.party.has(id) || id === LP.selfId;
+    // party/self/jobs from the encounter's own snapshot (see startEnc); fall back to LP for encounters
+    // that started before a 02/03 line was seen. No party list at all (solo) → keep every player.
+    const party = E.party || LP.party, self = E.selfId || LP.selfId;
+    const inParty = id => !party.size || party.has(id) || id === self;
     const rows = [];
     for (const [name, S] of Object.entries(E.stats)) {
       if (!isPlayerId(S.id) || !(S.damage > 0 || S.heal > 0) || !inParty(S.id)) continue;
-      rows.push({key:name, name, isMe:S.id === LP.selfId, job:LP.jobs[S.id] || '?',
+      rows.push({key:name, name, isMe:S.id === self, job:(E.jobs && E.jobs[S.id]) || LP.jobs[S.id] || '?',
         dps:S.damage / secs, damage:S.damage, hps:S.heal / secs, healed:S.heal, overheal:null, taken:S.taken, deaths:S.deaths,
         crit:S.hits ? S.crit / S.hits * 100 : 0, dh:S.hits ? S.dh / S.hits * 100 : 0, cdh:S.hits ? S.cdh / S.hits * 100 : 0,
         maxName:S.maxName, maxVal:S.max});
@@ -1167,6 +1180,9 @@ kbd{font-family:inherit;font-size:10.5px;font-weight:700;padding:1px 5px;border-
       const hits = history.filter(h => overlaps(h, E));
       if (hits.length) {
         for (const h of hits) {
+          // Same log-only fight read again (page reload / reconnect): rebuild it from the log, so entries
+          // saved by older versions with a wrong party filter heal themselves.
+          if (h.recovered && (h.segs || []).length === 1 && h.segs[0] === E.key) { Object.assign(h, encToSnap(E)); changed = true; continue; }
           h.segs = [...new Set([...(h.segs || []), E.key])];
           const merged = mergeBd(LP.all.filter(x => h.segs.includes(x.key)).map(x => x.bd));
           if (!h.bd || h.bdFromLog || bdTotal(merged) >= bdTotal(h.bd) * 0.9) { h.bd = merged; h.bdFromLog = true; changed = true; }
